@@ -21,6 +21,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -34,6 +35,17 @@ class MirrorService : Service() {
         private const val CHANNEL_ID = "lan_mirror"
         private const val NOTIF_ID = 1001
         private const val PORT = 8080
+
+        @Volatile
+        var statusMessage: String = "Idle — tap Start LAN Mirror (:8080)"
+
+        @Volatile
+        var onStatusChanged: (() -> Unit)? = null
+
+        fun updateStatus(msg: String) {
+            statusMessage = msg
+            onStatusChanged?.invoke()
+        }
     }
 
     private val running = AtomicBoolean(false)
@@ -47,6 +59,7 @@ class MirrorService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
+            updateStatus("Stopped by system (MediaProjection onStop).")
             cleanup()
             stopSelf()
         }
@@ -55,7 +68,13 @@ class MirrorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat()
+        try {
+            startForegroundCompat()
+        } catch (e: Exception) {
+            updateStatus("Foreground error: ${e.javaClass.simpleName}: ${e.message}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
         val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -66,8 +85,12 @@ class MirrorService : Service() {
         }
 
         if (resultCode != -1 && data != null && mediaProjection == null) {
-            startProjection(resultCode, data)
-            startHttpServer()
+            try {
+                startProjection(resultCode, data)
+                startHttpServer()
+            } catch (e: Exception) {
+                updateStatus("Projection error: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
         return START_NOT_STICKY
     }
@@ -99,12 +122,13 @@ class MirrorService : Service() {
 
     private fun startProjection(resultCode: Int, data: Intent) {
         val manager = getSystemService(MediaProjectionManager::class.java)
-        val projection = manager.getMediaProjection(resultCode, data) ?: return
+        val projection = manager.getMediaProjection(resultCode, data)
+            ?: throw IllegalStateException("getMediaProjection returned null")
         mediaProjection = projection
 
         val metrics = resources.displayMetrics
-        val width = metrics.widthPixels / 2
-        val height = metrics.heightPixels / 2
+        val width = (metrics.widthPixels / 2).coerceAtLeast(1)
+        val height = (metrics.heightPixels / 2).coerceAtLeast(1)
         val density = metrics.densityDpi
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
@@ -144,6 +168,8 @@ class MirrorService : Service() {
                 cropped.compress(Bitmap.CompressFormat.JPEG, 55, out)
                 cropped.recycle()
                 latestJpeg.set(out.toByteArray())
+            } catch (e: Exception) {
+                updateStatus("Frame error: ${e.javaClass.simpleName}: ${e.message}")
             } finally {
                 image.close()
             }
@@ -154,45 +180,55 @@ class MirrorService : Service() {
         if (running.getAndSet(true)) return
         Thread {
             try {
-                val socket = ServerSocket(PORT)
+                val socket = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(PORT))
+                }
                 serverSocket = socket
+                updateStatus("RUNNING — HTTP server listening on port $PORT")
                 while (running.get()) {
                     val client = socket.accept()
                     Thread { handleClient(client) }.start()
                 }
-            } catch (_: Exception) {
-                // Socket closed on stop
+            } catch (e: Exception) {
+                if (running.get()) {
+                    updateStatus("Server error: ${e.javaClass.simpleName}: ${e.message}")
+                }
             }
         }.start()
     }
 
     private fun handleClient(client: Socket) {
-        client.use { sock ->
-            val out = BufferedOutputStream(sock.getOutputStream())
-            val header = (
-                "HTTP/1.0 200 OK\r\n" +
-                    "Cache-Control: no-cache\r\n" +
-                    "Connection: close\r\n" +
-                    "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
-                ).toByteArray()
-            out.write(header)
-            out.flush()
+        try {
+            client.use { sock ->
+                val out = BufferedOutputStream(sock.getOutputStream())
+                val header = (
+                    "HTTP/1.0 200 OK\r\n" +
+                        "Cache-Control: no-cache\r\n" +
+                        "Connection: close\r\n" +
+                        "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
+                    ).toByteArray()
+                out.write(header)
+                out.flush()
 
-            while (running.get() && !sock.isClosed) {
-                val frame = latestJpeg.get()
-                if (frame != null) {
-                    val partHeader = (
-                        "--frame\r\n" +
-                            "Content-Type: image/jpeg\r\n" +
-                            "Content-Length: ${frame.size}\r\n\r\n"
-                        ).toByteArray()
-                    out.write(partHeader)
-                    out.write(frame)
-                    out.write("\r\n".toByteArray())
-                    out.flush()
+                while (running.get() && !sock.isClosed) {
+                    val frame = latestJpeg.get()
+                    if (frame != null) {
+                        val partHeader = (
+                            "--frame\r\n" +
+                                "Content-Type: image/jpeg\r\n" +
+                                "Content-Length: ${frame.size}\r\n\r\n"
+                            ).toByteArray()
+                        out.write(partHeader)
+                        out.write(frame)
+                        out.write("\r\n".toByteArray())
+                        out.flush()
+                    }
+                    Thread.sleep(100)
                 }
-                Thread.sleep(100)
             }
+        } catch (_: Exception) {
+            // Browser tab closed or refreshed
         }
     }
 
