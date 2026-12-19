@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -40,9 +41,13 @@ class MirrorService : Service() {
     companion object {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "data"
+        const val ACTION_STOP = "com.example.lanmirror.ACTION_STOP"
         private const val CHANNEL_ID = "lan_mirror"
         private const val NOTIF_ID = 1001
         private const val PORT = 8080
+
+        @Volatile
+        var isRunning: Boolean = false
 
         @Volatile
         var statusMessage: String = "Idle — tap Start LAN Mirror (:8080)"
@@ -61,6 +66,7 @@ class MirrorService : Service() {
     private val frameCount = AtomicLong(0)
     private val activeClients = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val jpegBuffer = ByteArrayOutputStream(64 * 1024)
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -73,9 +79,9 @@ class MirrorService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            projState = "STOPPED by system (onStop)"
-            refreshStatus()
+            projState = "Stopped"
             cleanup()
+            updateStatus("Stopped by system.")
             stopSelf()
         }
     }
@@ -84,14 +90,24 @@ class MirrorService : Service() {
 
     private fun refreshStatus() {
         updateStatus(
-            "RUNNING on port $PORT\n" +
+            (if (running.get()) "RUNNING on port $PORT" else "STOPPED") + "\n" +
                 "Projection: $projState\n" +
                 "Frames captured: ${frameCount.get()} | Viewers: ${activeClients.get()}"
         )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        projState = "onStartCommand reached"
+        if (intent?.action == ACTION_STOP) {
+            projState = "Stopped by user"
+            cleanup()
+            updateStatus("Stopped — tap Start LAN Mirror (:8080) to restart.")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        isRunning = true
+        projState = "Starting..."
         refreshStatus()
 
         try {
@@ -99,6 +115,7 @@ class MirrorService : Service() {
             projState = "Foreground OK"
             refreshStatus()
         } catch (e: Exception) {
+            isRunning = false
             projState = "Foreground ERR: ${e.javaClass.simpleName}: ${e.message}"
             refreshStatus()
             return START_NOT_STICKY
@@ -138,11 +155,23 @@ class MirrorService : Service() {
             )
             manager.createNotificationChannel(channel)
         }
+
+        val stopIntent = Intent(this, MirrorService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            0,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("LAN Mirror active")
             .setContentText("Streaming on port $PORT")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "Stop", stopPendingIntent)
             .build()
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -202,16 +231,21 @@ class MirrorService : Service() {
                     Bitmap.Config.ARGB_8888
                 )
                 rawBitmap.copyPixelsFromBuffer(buffer)
-                val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
-                rawBitmap.recycle()
+                val finalBitmap = if (rowPadding == 0) {
+                    rawBitmap
+                } else {
+                    Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height).also {
+                        rawBitmap.recycle()
+                    }
+                }
 
-                val out = ByteArrayOutputStream()
-                cropped.compress(Bitmap.CompressFormat.JPEG, 55, out)
-                cropped.recycle()
-                latestJpeg.set(out.toByteArray())
+                jpegBuffer.reset()
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 60, jpegBuffer)
+                finalBitmap.recycle()
+                latestJpeg.set(jpegBuffer.toByteArray())
 
                 val count = frameCount.incrementAndGet()
-                if (count == 1L || count % 10L == 0L) {
+                if (count == 1L || count % 15L == 0L) {
                     projState = "Capturing (${image.width}x${image.height})"
                     refreshStatus()
                 }
@@ -236,7 +270,7 @@ class MirrorService : Service() {
             imageHandler
         )
 
-        projState = "VirtualDisplay OK (${width}x${height}), waiting for frame"
+        projState = "VirtualDisplay OK (${width}x${height})"
         refreshStatus()
     }
 
@@ -267,6 +301,7 @@ class MirrorService : Service() {
         try {
             client.use { sock ->
                 sock.soTimeout = 10000
+                sock.tcpNoDelay = true
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
                 val requestLine = reader.readLine() ?: return
                 val path = requestLine.split(" ").getOrNull(1) ?: "/"
@@ -276,7 +311,7 @@ class MirrorService : Service() {
                     if (line.isEmpty()) break
                 }
 
-                val out = BufferedOutputStream(sock.getOutputStream())
+                val out = BufferedOutputStream(sock.getOutputStream(), 64 * 1024)
                 when {
                     path.startsWith("/favicon.ico") -> {
                         out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
@@ -305,7 +340,7 @@ class MirrorService : Service() {
               </style>
             </head>
             <body>
-              <header>LanMirror Connected &mdash; $projState &mdash; Frames: <b>$frames</b></header>
+              <header>LanMirror Live &mdash; $projState &mdash; Frames: <b>$frames</b></header>
               <img src="/stream" alt="Waiting for screen frame from phone..." />
             </body>
             </html>
@@ -336,9 +371,11 @@ class MirrorService : Service() {
             out.write(header)
             out.flush()
 
+            var lastSentId = -1L
             while (running.get() && !sock.isClosed) {
+                val currentId = frameCount.get()
                 val frame = latestJpeg.get()
-                if (frame != null) {
+                if (frame != null && currentId != lastSentId) {
                     val partHeader = (
                         "--frame\r\n" +
                             "Content-Type: image/jpeg\r\n" +
@@ -348,8 +385,10 @@ class MirrorService : Service() {
                     out.write(frame)
                     out.write("\r\n".toByteArray())
                     out.flush()
+                    lastSentId = currentId
+                } else {
+                    Thread.sleep(16)
                 }
-                Thread.sleep(100)
             }
         } finally {
             activeClients.decrementAndGet()
@@ -359,12 +398,16 @@ class MirrorService : Service() {
 
     private fun cleanup() {
         running.set(false)
+        isRunning = false
         try { serverSocket?.close() } catch (_: Exception) {}
-        virtualDisplay?.release()
-        imageReader?.close()
+        serverSocket = null
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { imageReader?.close() } catch (_: Exception) {}
+        imageReader = null
         imageThread?.quitSafely()
         imageThread = null
-        mediaProjection?.unregisterCallback(projectionCallback)
+        try { mediaProjection?.unregisterCallback(projectionCallback) } catch (_: Exception) {}
         mediaProjection = null
     }
 
