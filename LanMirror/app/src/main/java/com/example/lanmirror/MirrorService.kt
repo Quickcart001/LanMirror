@@ -130,15 +130,20 @@ class MirrorService : Service() {
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
+        updateStatus("Starting MediaProjection...\nViewers: ${activeClients.get()}")
+
         val manager = getSystemService(MediaProjectionManager::class.java)
         val projection = manager.getMediaProjection(resultCode, data)
             ?: throw IllegalStateException("getMediaProjection returned null")
         mediaProjection = projection
 
         val metrics = resources.displayMetrics
-        val width = (metrics.widthPixels / 2).coerceAtLeast(1)
-        val height = (metrics.heightPixels / 2).coerceAtLeast(1)
+        val width = ((metrics.widthPixels / 2) / 2 * 2).coerceAtLeast(2)
+        val height = ((metrics.heightPixels / 2) / 2 * 2).coerceAtLeast(2)
         val density = metrics.densityDpi
+
+        val imageThread = android.os.HandlerThread("LanMirrorImageThread").apply { start() }
+        val imageHandler = Handler(imageThread.looper)
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
@@ -153,24 +158,38 @@ class MirrorService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface,
             null,
-            mainHandler
+            imageHandler
+        )
+
+        updateStatus(
+            "RUNNING on port $PORT\n" +
+                "VirtualDisplay created (${width}x${height})\n" +
+                "Frames captured: 0 | Viewers: ${activeClients.get()}"
         )
 
         reader.setOnImageAvailableListener({ ir ->
-            val image = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val image = try {
+                ir.acquireLatestImage()
+            } catch (_: Exception) {
+                null
+            } ?: return@setOnImageAvailableListener
+
             try {
                 val plane = image.planes[0]
+                val buffer = plane.buffer
+                buffer.rewind()
+
                 val rowStride = plane.rowStride
                 val pixelStride = plane.pixelStride
-                val rowPadding = rowStride - pixelStride * width
+                val rowPadding = rowStride - pixelStride * image.width
 
                 val rawBitmap = Bitmap.createBitmap(
-                    width + rowPadding / pixelStride,
-                    height,
+                    image.width + rowPadding / pixelStride,
+                    image.height,
                     Bitmap.Config.ARGB_8888
                 )
-                rawBitmap.copyPixelsFromBuffer(plane.buffer)
-                val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, width, height)
+                rawBitmap.copyPixelsFromBuffer(buffer)
+                val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
                 rawBitmap.recycle()
 
                 val out = ByteArrayOutputStream()
@@ -183,7 +202,7 @@ class MirrorService : Service() {
                     updateStatus(
                         "RUNNING on port $PORT\n" +
                             "Frames captured: $count | Viewers: ${activeClients.get()}\n" +
-                            "Resolution: ${width}x${height}"
+                            "Resolution: ${image.width}x${image.height}"
                     )
                 }
             } catch (e: Exception) {
@@ -191,9 +210,8 @@ class MirrorService : Service() {
             } finally {
                 image.close()
             }
-        }, mainHandler)
+        }, imageHandler)
     }
-
     private fun startHttpServer() {
         if (running.getAndSet(true)) return
         Thread {
