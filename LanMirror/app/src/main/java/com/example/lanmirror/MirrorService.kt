@@ -68,13 +68,18 @@ class MirrorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        updateStatus("onStartCommand reached...")
+
         try {
             startForegroundCompat()
+            updateStatus("Foreground started, opening port $PORT...")
         } catch (e: Exception) {
             updateStatus("Foreground error: ${e.javaClass.simpleName}: ${e.message}")
-            stopSelf()
             return START_NOT_STICKY
         }
+
+        // Start HTTP server immediately so Chrome can connect even if projection fails
+        startHttpServer()
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
         val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -87,14 +92,12 @@ class MirrorService : Service() {
         if (resultCode != -1 && data != null && mediaProjection == null) {
             try {
                 startProjection(resultCode, data)
-                startHttpServer()
             } catch (e: Exception) {
                 updateStatus("Projection error: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
         return START_NOT_STICKY
     }
-
     private fun startForegroundCompat() {
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
