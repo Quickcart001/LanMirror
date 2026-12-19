@@ -1,5 +1,6 @@
 package com.example.lanmirror
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -15,8 +16,11 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import java.io.BufferedOutputStream
@@ -61,11 +65,16 @@ class MirrorService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var imageThread: HandlerThread? = null
     private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var projState: String = "Not started"
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            updateStatus("Stopped by system (MediaProjection onStop).")
+            projState = "STOPPED by system (onStop)"
+            refreshStatus()
             cleanup()
             stopSelf()
         }
@@ -73,20 +82,31 @@ class MirrorService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun refreshStatus() {
+        updateStatus(
+            "RUNNING on port $PORT\n" +
+                "Projection: $projState\n" +
+                "Frames captured: ${frameCount.get()} | Viewers: ${activeClients.get()}"
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        updateStatus("onStartCommand reached...")
+        projState = "onStartCommand reached"
+        refreshStatus()
 
         try {
             startForegroundCompat()
-            updateStatus("Foreground started, opening port $PORT...")
+            projState = "Foreground OK"
+            refreshStatus()
         } catch (e: Exception) {
-            updateStatus("Foreground error: ${e.javaClass.simpleName}: ${e.message}")
+            projState = "Foreground ERR: ${e.javaClass.simpleName}: ${e.message}"
+            refreshStatus()
             return START_NOT_STICKY
         }
 
         startHttpServer()
 
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -999) ?: -999
         val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
         } else {
@@ -94,12 +114,16 @@ class MirrorService : Service() {
             intent?.getParcelableExtra(EXTRA_DATA)
         }
 
-        if (resultCode != -1 && data != null && mediaProjection == null) {
+        if (resultCode == Activity.RESULT_OK && data != null && mediaProjection == null) {
             try {
                 startProjection(resultCode, data)
             } catch (e: Exception) {
-                updateStatus("Projection error: ${e.javaClass.simpleName}: ${e.message}")
+                projState = "Projection ERR: ${e.javaClass.simpleName}: ${e.message}"
+                refreshStatus()
             }
+        } else if (mediaProjection == null) {
+            projState = "Skipped (code=$resultCode, dataNull=${data == null})"
+            refreshStatus()
         }
         return START_NOT_STICKY
     }
@@ -130,25 +154,32 @@ class MirrorService : Service() {
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
-        updateStatus("Step 1: Calling getMediaProjection...\nViewers: ${activeClients.get()}")
-
         val manager = getSystemService(MediaProjectionManager::class.java)
         val projection = manager.getMediaProjection(resultCode, data)
             ?: throw IllegalStateException("getMediaProjection returned null")
         mediaProjection = projection
 
-        val metrics = resources.displayMetrics
-        val width = ((metrics.widthPixels / 2) / 2 * 2).coerceAtLeast(2)
-        val height = ((metrics.heightPixels / 2) / 2 * 2).coerceAtLeast(2)
-        val density = metrics.densityDpi
+        val wm = getSystemService(WindowManager::class.java)
+        val (rawW, rawH, density) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.currentWindowMetrics.bounds
+            Triple(b.width(), b.height(), resources.displayMetrics.densityDpi)
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            Triple(dm.widthPixels, dm.heightPixels, dm.densityDpi)
+        }
 
-        val imageThread = android.os.HandlerThread("LanMirrorImageThread").apply { start() }
-        val imageHandler = Handler(imageThread.looper)
+        val width = ((rawW / 2) / 2 * 2).coerceAtLeast(2)
+        val height = ((rawH / 2) / 2 * 2).coerceAtLeast(2)
+
+        val thread = HandlerThread("LanMirrorImageThread").apply { start() }
+        imageThread = thread
+        val imageHandler = Handler(thread.looper)
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         imageReader = reader
 
-        // Register listener BEFORE creating VirtualDisplay
         reader.setOnImageAvailableListener({ ir ->
             val image = try {
                 ir.acquireLatestImage()
@@ -181,20 +212,17 @@ class MirrorService : Service() {
 
                 val count = frameCount.incrementAndGet()
                 if (count == 1L || count % 10L == 0L) {
-                    updateStatus(
-                        "RUNNING on port $PORT\n" +
-                            "Frames captured: $count | Viewers: ${activeClients.get()}\n" +
-                            "Resolution: ${image.width}x${image.height}"
-                    )
+                    projState = "Capturing (${image.width}x${image.height})"
+                    refreshStatus()
                 }
             } catch (e: Exception) {
-                updateStatus("Frame error: ${e.javaClass.simpleName}: ${e.message}")
+                projState = "Frame ERR: ${e.javaClass.simpleName}: ${e.message}"
+                refreshStatus()
             } finally {
                 image.close()
             }
         }, imageHandler)
 
-        updateStatus("Step 2: Registering callback & creating VirtualDisplay...")
         projection.registerCallback(projectionCallback, mainHandler)
 
         virtualDisplay = projection.createVirtualDisplay(
@@ -208,12 +236,10 @@ class MirrorService : Service() {
             imageHandler
         )
 
-        updateStatus(
-            "Step 3: VirtualDisplay ready (${width}x${height})\n" +
-                "Frames captured: ${frameCount.get()} | Viewers: ${activeClients.get()}\n" +
-                "Swipe screen or open another app to trigger frames"
-        )
+        projState = "VirtualDisplay OK (${width}x${height}), waiting for frame"
+        refreshStatus()
     }
+
     private fun startHttpServer() {
         if (running.getAndSet(true)) return
         Thread {
@@ -223,18 +249,15 @@ class MirrorService : Service() {
                     bind(InetSocketAddress(PORT))
                 }
                 serverSocket = socket
-                updateStatus(
-                    "RUNNING on port $PORT\n" +
-                        "Frames captured: 0 | Viewers: 0\n" +
-                        "Waiting for first screen frame..."
-                )
+                refreshStatus()
                 while (running.get()) {
                     val client = socket.accept()
                     Thread { handleClient(client) }.start()
                 }
             } catch (e: Exception) {
                 if (running.get()) {
-                    updateStatus("Server error: ${e.javaClass.simpleName}: ${e.message}")
+                    projState = "Server ERR: ${e.javaClass.simpleName}: ${e.message}"
+                    refreshStatus()
                 }
             }
         }.start()
@@ -248,14 +271,12 @@ class MirrorService : Service() {
                 val requestLine = reader.readLine() ?: return
                 val path = requestLine.split(" ").getOrNull(1) ?: "/"
 
-                // Drain remaining HTTP request headers
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isEmpty()) break
                 }
 
                 val out = BufferedOutputStream(sock.getOutputStream())
-
                 when {
                     path.startsWith("/favicon.ico") -> {
                         out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
@@ -266,7 +287,6 @@ class MirrorService : Service() {
                 }
             }
         } catch (_: Exception) {
-            // Browser tab closed or refreshed
         }
     }
 
@@ -285,7 +305,7 @@ class MirrorService : Service() {
               </style>
             </head>
             <body>
-              <header>LanMirror Connected &mdash; Frames captured so far: <b>$frames</b></header>
+              <header>LanMirror Connected &mdash; $projState &mdash; Frames: <b>$frames</b></header>
               <img src="/stream" alt="Waiting for screen frame from phone..." />
             </body>
             </html>
@@ -304,11 +324,8 @@ class MirrorService : Service() {
     }
 
     private fun serveMjpegStream(sock: Socket, out: BufferedOutputStream) {
-        val viewers = activeClients.incrementAndGet()
-        updateStatus(
-            "RUNNING on port $PORT\n" +
-                "Frames captured: ${frameCount.get()} | Viewers: $viewers"
-        )
+        activeClients.incrementAndGet()
+        refreshStatus()
         try {
             val header = (
                 "HTTP/1.0 200 OK\r\n" +
@@ -335,11 +352,8 @@ class MirrorService : Service() {
                 Thread.sleep(100)
             }
         } finally {
-            val remaining = activeClients.decrementAndGet()
-            updateStatus(
-                "RUNNING on port $PORT\n" +
-                    "Frames captured: ${frameCount.get()} | Viewers: $remaining"
-            )
+            activeClients.decrementAndGet()
+            refreshStatus()
         }
     }
 
@@ -348,6 +362,8 @@ class MirrorService : Service() {
         try { serverSocket?.close() } catch (_: Exception) {}
         virtualDisplay?.release()
         imageReader?.close()
+        imageThread?.quitSafely()
+        imageThread = null
         mediaProjection?.unregisterCallback(projectionCallback)
         mediaProjection = null
     }
