@@ -20,11 +20,15 @@ import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class MirrorService : Service() {
@@ -50,6 +54,8 @@ class MirrorService : Service() {
 
     private val running = AtomicBoolean(false)
     private val latestJpeg = AtomicReference<ByteArray?>(null)
+    private val frameCount = AtomicLong(0)
+    private val activeClients = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var mediaProjection: MediaProjection? = null
@@ -78,7 +84,6 @@ class MirrorService : Service() {
             return START_NOT_STICKY
         }
 
-        // Start HTTP server immediately so Chrome can connect even if projection fails
         startHttpServer()
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
@@ -98,6 +103,7 @@ class MirrorService : Service() {
         }
         return START_NOT_STICKY
     }
+
     private fun startForegroundCompat() {
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -171,6 +177,15 @@ class MirrorService : Service() {
                 cropped.compress(Bitmap.CompressFormat.JPEG, 55, out)
                 cropped.recycle()
                 latestJpeg.set(out.toByteArray())
+
+                val count = frameCount.incrementAndGet()
+                if (count == 1L || count % 10L == 0L) {
+                    updateStatus(
+                        "RUNNING on port $PORT\n" +
+                            "Frames captured: $count | Viewers: ${activeClients.get()}\n" +
+                            "Resolution: ${width}x${height}"
+                    )
+                }
             } catch (e: Exception) {
                 updateStatus("Frame error: ${e.javaClass.simpleName}: ${e.message}")
             } finally {
@@ -188,7 +203,11 @@ class MirrorService : Service() {
                     bind(InetSocketAddress(PORT))
                 }
                 serverSocket = socket
-                updateStatus("RUNNING — HTTP server listening on port $PORT")
+                updateStatus(
+                    "RUNNING on port $PORT\n" +
+                        "Frames captured: 0 | Viewers: 0\n" +
+                        "Waiting for first screen frame..."
+                )
                 while (running.get()) {
                     val client = socket.accept()
                     Thread { handleClient(client) }.start()
@@ -204,34 +223,103 @@ class MirrorService : Service() {
     private fun handleClient(client: Socket) {
         try {
             client.use { sock ->
-                val out = BufferedOutputStream(sock.getOutputStream())
-                val header = (
-                    "HTTP/1.0 200 OK\r\n" +
-                        "Cache-Control: no-cache\r\n" +
-                        "Connection: close\r\n" +
-                        "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
-                    ).toByteArray()
-                out.write(header)
-                out.flush()
+                sock.soTimeout = 10000
+                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                val requestLine = reader.readLine() ?: return
+                val path = requestLine.split(" ").getOrNull(1) ?: "/"
 
-                while (running.get() && !sock.isClosed) {
-                    val frame = latestJpeg.get()
-                    if (frame != null) {
-                        val partHeader = (
-                            "--frame\r\n" +
-                                "Content-Type: image/jpeg\r\n" +
-                                "Content-Length: ${frame.size}\r\n\r\n"
-                            ).toByteArray()
-                        out.write(partHeader)
-                        out.write(frame)
-                        out.write("\r\n".toByteArray())
+                // Drain remaining HTTP request headers
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
+
+                val out = BufferedOutputStream(sock.getOutputStream())
+
+                when {
+                    path.startsWith("/favicon.ico") -> {
+                        out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
                         out.flush()
                     }
-                    Thread.sleep(100)
+                    path.startsWith("/stream") -> serveMjpegStream(sock, out)
+                    else -> serveHtmlViewer(out)
                 }
             }
         } catch (_: Exception) {
             // Browser tab closed or refreshed
+        }
+    }
+
+    private fun serveHtmlViewer(out: BufferedOutputStream) {
+        val frames = frameCount.get()
+        val html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <meta charset="utf-8" />
+              <title>LanMirror Live</title>
+              <style>
+                body { margin: 0; background: #111; color: #eee; font-family: sans-serif; text-align: center; }
+                header { padding: 10px; background: #1e1e1e; font-size: 14px; }
+                img { max-width: 100%; max-height: calc(100vh - 46px); margin-top: 6px; border: 1px solid #333; }
+              </style>
+            </head>
+            <body>
+              <header>LanMirror Connected &mdash; Frames captured so far: <b>$frames</b></header>
+              <img src="/stream" alt="Waiting for screen frame from phone..." />
+            </body>
+            </html>
+        """.trimIndent().toByteArray()
+
+        val header = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: text/html; charset=utf-8\r\n" +
+                "Content-Length: ${html.size}\r\n" +
+                "Cache-Control: no-cache\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray()
+        out.write(header)
+        out.write(html)
+        out.flush()
+    }
+
+    private fun serveMjpegStream(sock: Socket, out: BufferedOutputStream) {
+        val viewers = activeClients.incrementAndGet()
+        updateStatus(
+            "RUNNING on port $PORT\n" +
+                "Frames captured: ${frameCount.get()} | Viewers: $viewers"
+        )
+        try {
+            val header = (
+                "HTTP/1.0 200 OK\r\n" +
+                    "Cache-Control: no-cache\r\n" +
+                    "Connection: close\r\n" +
+                    "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
+                ).toByteArray()
+            out.write(header)
+            out.flush()
+
+            while (running.get() && !sock.isClosed) {
+                val frame = latestJpeg.get()
+                if (frame != null) {
+                    val partHeader = (
+                        "--frame\r\n" +
+                            "Content-Type: image/jpeg\r\n" +
+                            "Content-Length: ${frame.size}\r\n\r\n"
+                        ).toByteArray()
+                    out.write(partHeader)
+                    out.write(frame)
+                    out.write("\r\n".toByteArray())
+                    out.flush()
+                }
+                Thread.sleep(100)
+            }
+        } finally {
+            val remaining = activeClients.decrementAndGet()
+            updateStatus(
+                "RUNNING on port $PORT\n" +
+                    "Frames captured: ${frameCount.get()} | Viewers: $remaining"
+            )
         }
     }
 
