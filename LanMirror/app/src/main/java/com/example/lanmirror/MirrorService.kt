@@ -35,7 +35,7 @@ class MirrorService : Service() {
 
     companion object {
         // >>> CHANGE THESE TO YOUR DEPLOYED CLOUD RELAY URL AND ROOM <<<
-        const val RELAY_BASE_URL = "https://lanmirror-relay.onrender.com"
+        const val RELAY_BASE_URL = "https://lanmirror-relay.onrender.com/"
         const val ROOM_ID = "rafik-01"
 
         const val EXTRA_RESULT_CODE = "result_code"
