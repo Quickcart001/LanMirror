@@ -130,7 +130,7 @@ class MirrorService : Service() {
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
-        updateStatus("Starting MediaProjection...\nViewers: ${activeClients.get()}")
+        updateStatus("Step 1: Calling getMediaProjection...\nViewers: ${activeClients.get()}")
 
         val manager = getSystemService(MediaProjectionManager::class.java)
         val projection = manager.getMediaProjection(resultCode, data)
@@ -145,28 +145,10 @@ class MirrorService : Service() {
         val imageThread = android.os.HandlerThread("LanMirrorImageThread").apply { start() }
         val imageHandler = Handler(imageThread.looper)
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         imageReader = reader
 
-        projection.registerCallback(projectionCallback, mainHandler)
-
-        virtualDisplay = projection.createVirtualDisplay(
-            "LanMirrorDisplay",
-            width,
-            height,
-            density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            imageHandler
-        )
-
-        updateStatus(
-            "RUNNING on port $PORT\n" +
-                "VirtualDisplay created (${width}x${height})\n" +
-                "Frames captured: 0 | Viewers: ${activeClients.get()}"
-        )
-
+        // Register listener BEFORE creating VirtualDisplay
         reader.setOnImageAvailableListener({ ir ->
             val image = try {
                 ir.acquireLatestImage()
@@ -211,6 +193,26 @@ class MirrorService : Service() {
                 image.close()
             }
         }, imageHandler)
+
+        updateStatus("Step 2: Registering callback & creating VirtualDisplay...")
+        projection.registerCallback(projectionCallback, mainHandler)
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "LanMirrorDisplay",
+            width,
+            height,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            imageHandler
+        )
+
+        updateStatus(
+            "Step 3: VirtualDisplay ready (${width}x${height})\n" +
+                "Frames captured: ${frameCount.get()} | Viewers: ${activeClients.get()}\n" +
+                "Swipe screen or open another app to trigger frames"
+        )
     }
     private fun startHttpServer() {
         if (running.getAndSet(true)) return
