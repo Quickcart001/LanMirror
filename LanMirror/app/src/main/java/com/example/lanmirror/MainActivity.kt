@@ -2,6 +2,7 @@ package com.example.lanmirror
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
@@ -66,6 +67,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val stopButton = Button(this).apply {
+            text = "Stop LAN Mirror"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#C62828"))
+            setOnClickListener {
+                val stopIntent = Intent(this@MainActivity, MirrorService::class.java).apply {
+                    action = MirrorService.ACTION_STOP
+                }
+                startService(stopIntent)
+            }
+        }
+
         val refreshButton = Button(this).apply {
             text = "Refresh IP & Status"
             setOnClickListener { refreshStatus() }
@@ -79,6 +92,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         container.addView(startButton)
+        container.addView(stopButton)
         container.addView(refreshButton)
         container.addView(statusText)
 
