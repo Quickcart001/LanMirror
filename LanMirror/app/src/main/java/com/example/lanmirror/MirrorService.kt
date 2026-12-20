@@ -35,7 +35,7 @@ class MirrorService : Service() {
 
     companion object {
         // >>> CHANGE THESE TO YOUR DEPLOYED CLOUD RELAY URL AND ROOM <<<
-        const val RELAY_BASE_URL = "https://lanmirror-relay.onrender.com/"
+        const val RELAY_BASE_URL = "https://lanmirror-relay.onrender.com"
         const val ROOM_ID = "rafik-01"
 
         const val EXTRA_RESULT_CODE = "result_code"
@@ -64,7 +64,7 @@ class MirrorService : Service() {
     private val frameCount = AtomicLong(0)
     private val sentCount = AtomicLong(0)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val jpegBuffer = ByteArrayOutputStream(64 * 1024)
+    private val jpegBuffer = ByteArrayOutputStream(32 * 1024)
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -193,15 +193,15 @@ class MirrorService : Service() {
             Triple(dm.widthPixels, dm.heightPixels, dm.densityDpi)
         }
 
-        // Half resolution keeps upload fast and smooth over SIM mobile data
-        val width = ((rawW / 2) / 2 * 2).coerceAtLeast(2)
-        val height = ((rawH / 2) / 2 * 2).coerceAtLeast(2)
+        // 1/3 resolution keeps frame size small (~15-25 KB) for low latency on SIM data
+        val width = ((rawW / 3) / 2 * 2).coerceAtLeast(2)
+        val height = ((rawH / 3) / 2 * 2).coerceAtLeast(2)
 
         val thread = HandlerThread("LanMirrorImageThread").apply { start() }
         imageThread = thread
         val imageHandler = Handler(thread.looper)
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
 
         reader.setOnImageAvailableListener({ ir ->
@@ -235,7 +235,7 @@ class MirrorService : Service() {
                 }
 
                 jpegBuffer.reset()
-                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 50, jpegBuffer)
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 30, jpegBuffer)
                 finalBitmap.recycle()
                 latestJpeg.set(jpegBuffer.toByteArray())
                 frameCount.incrementAndGet()
@@ -274,9 +274,11 @@ class MirrorService : Service() {
                         val conn = (URL(uploadEndpoint).openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"
                             doOutput = true
-                            connectTimeout = 5000
-                            readTimeout = 5000
+                            connectTimeout = 3000
+                            readTimeout = 3000
+                            useCaches = false
                             setRequestProperty("Content-Type", "image/jpeg")
+                            setRequestProperty("Connection", "keep-alive")
                             setFixedLengthStreamingMode(frame.size)
                         }
                         conn.outputStream.use { it.write(frame) }
@@ -297,11 +299,10 @@ class MirrorService : Service() {
                     } catch (e: Exception) {
                         cloudState = "Upload ERR: ${e.javaClass.simpleName}"
                         refreshStatus()
-                        Thread.sleep(500)
+                        Thread.sleep(400)
                     }
-                } else {
-                    Thread.sleep(30)
                 }
+                Thread.sleep(150)
             }
         }.start()
     }
