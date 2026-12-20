@@ -18,8 +18,6 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import java.net.Inet4Address
-import java.net.NetworkInterface
 
 class MainActivity : AppCompatActivity() {
 
@@ -27,7 +25,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusBadgeText: TextView
     private lateinit var urlBoxText: TextView
     private lateinit var detailStatusText: TextView
-    private var primaryStreamUrl: String = ""
+
+    private val viewerUrl: String
+        get() = "${MirrorService.RELAY_BASE_URL.trimEnd('/')}/?room=${MirrorService.ROOM_ID}"
 
     private val projectionManager by lazy {
         getSystemService(MediaProjectionManager::class.java)
@@ -39,13 +39,15 @@ class MainActivity : AppCompatActivity() {
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             try {
-                MirrorService.statusMessage = "Starting mirror service..."
+                MirrorService.statusMessage = "Starting cloud mirror service..."
                 val intent = Intent(this, MirrorService::class.java).apply {
                     putExtra(MirrorService.EXTRA_RESULT_CODE, result.resultCode)
                     putExtra(MirrorService.EXTRA_DATA, data)
                 }
                 ContextCompat.startForegroundService(this, intent)
                 refreshStatus()
+                // Minimize app silently right after permission is granted
+                moveTaskToBack(true)
             } catch (e: Exception) {
                 MirrorService.statusMessage = "Start failed: ${e.javaClass.simpleName}: ${e.message}"
                 refreshStatus()
@@ -66,7 +68,6 @@ class MainActivity : AppCompatActivity() {
 
         val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
 
-        // Deep ambient gradient backdrop (Apple-style dark liquid glass feel)
         val rootScroll = ScrollView(this).apply {
             isFillViewport = true
             background = GradientDrawable(
@@ -84,7 +85,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(42), dp(20), dp(28))
         }
 
-        // Top Header + Live Pill Badge
         val title = TextView(this).apply {
             text = "LanMirror"
             textSize = 30f
@@ -93,7 +93,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "Wireless screen stream to laptop browser"
+            text = "Cloud screen stream over SIM mobile data"
             textSize = 13f
             setTextColor(Color.parseColor("#A8B8D8"))
             setPadding(0, dp(2), 0, dp(16))
@@ -126,34 +126,33 @@ class MainActivity : AppCompatActivity() {
         badgeRow.addView(statusDot)
         badgeRow.addView(statusBadgeText)
 
-        // Glass Card 1: Stream URLs
+        // Glass Card 1: Cloud Viewer URL
         val urlCard = createGlassCard(dp)
         val urlHeader = TextView(this).apply {
-            text = "STREAM URL"
+            text = "CLOUD VIEWER URL"
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#93C5FD"))
             letterSpacing = 0.1f
         }
         urlBoxText = TextView(this).apply {
-            textSize = 15f
+            text = viewerUrl
+            textSize = 14f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.WHITE)
             setTextIsSelectable(true)
             setPadding(0, dp(8), 0, dp(12))
         }
         val copyBtn = Button(this).apply {
-            text = "Copy Stream Link"
+            text = "Copy Viewer Link"
             isAllCaps = false
             textSize = 13f
             setTextColor(Color.WHITE)
             background = glassPill("#3338BDF8", "#6638BDF8", dp(16).toFloat())
             setOnClickListener {
-                if (primaryStreamUrl.isNotEmpty()) {
-                    val cb = getSystemService(ClipboardManager::class.java)
-                    cb.setPrimaryClip(ClipData.newPlainText("LanMirror URL", primaryStreamUrl))
-                    Toast.makeText(this@MainActivity, "Copied: $primaryStreamUrl", Toast.LENGTH_SHORT).show()
-                }
+                val cb = getSystemService(ClipboardManager::class.java)
+                cb.setPrimaryClip(ClipData.newPlainText("LanMirror URL", viewerUrl))
+                Toast.makeText(this@MainActivity, "Copied: $viewerUrl", Toast.LENGTH_SHORT).show()
             }
         }
         urlCard.addView(urlHeader)
@@ -171,9 +170,7 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(Color.parseColor("#2563EB"), Color.parseColor("#38BDF8"))
-            ).apply {
-                cornerRadius = dp(18).toFloat()
-            }
+            ).apply { cornerRadius = dp(18).toFloat() }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(52)
@@ -251,6 +248,11 @@ class MainActivity : AppCompatActivity() {
         rootScroll.addView(container)
         setContentView(rootScroll)
         refreshStatus()
+
+        // Auto-trigger capture permission popup on launch (boot / task-swipe restart)
+        if (!MirrorService.isRunning) {
+            captureLauncher.launch(projectionManager.createScreenCaptureIntent())
+        }
     }
 
     private fun createGlassCard(dp: (Int) -> Int): LinearLayout {
@@ -293,40 +295,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshStatus() {
-        val ips = getLocalIpv4Addresses()
-        val hotspotFirst = ips.sortedByDescending { (iface, _) ->
-            iface.contains("swlan") || iface.contains("ap") || iface.contains("wlan")
-        }
-        primaryStreamUrl = hotspotFirst.firstOrNull()?.let { "http://${it.second}:8080" } ?: ""
-
-        urlBoxText.text = if (hotspotFirst.isEmpty()) {
-            "Turn on Hotspot or Wi-Fi to generate URL"
-        } else {
-            hotspotFirst.joinToString("\n") { (iface, ip) -> "http://$ip:8080  ($iface)" }
-        }
-
+        urlBoxText.text = viewerUrl
         val live = MirrorService.isRunning
         statusDot.setTextColor(Color.parseColor(if (live) "#4ADE80" else "#94A3B8"))
         statusBadgeText.text = if (live) "LIVE STREAMING" else "IDLE"
         detailStatusText.text = MirrorService.statusMessage
-    }
-
-    private fun getLocalIpv4Addresses(): List<Pair<String, String>> {
-        val result = mutableListOf<Pair<String, String>>()
-        try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return result
-            for (iface in interfaces) {
-                if (!iface.isUp || iface.isLoopback) continue
-                for (addr in iface.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val host = addr.hostAddress ?: continue
-                        result.add(iface.name to host)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            result.add("error" to (e.message ?: "unknown"))
-        }
-        return result
     }
 }
