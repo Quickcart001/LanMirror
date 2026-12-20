@@ -1,6 +1,7 @@
 package com.example.lanmirror
 
 import android.app.Activity
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -48,7 +49,7 @@ class MirrorService : Service() {
         var isRunning: Boolean = false
 
         @Volatile
-        var statusMessage: String = "Idle — tap Start Screen Mirror"
+        var statusMessage: String = "Idle — waiting for capture permission"
 
         @Volatile
         var onStatusChanged: (() -> Unit)? = null
@@ -70,6 +71,9 @@ class MirrorService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var imageThread: HandlerThread? = null
+
+    @Volatile
+    private var stoppedByUser: Boolean = false
 
     @Volatile
     private var cloudState: String = "Idle"
@@ -96,6 +100,7 @@ class MirrorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            stoppedByUser = true
             cloudState = "Stopped by user"
             cleanup()
             updateStatus("Stopped — tap Start Screen Mirror to restart.")
@@ -104,6 +109,7 @@ class MirrorService : Service() {
             return START_NOT_STICKY
         }
 
+        stoppedByUser = false
         isRunning = true
         running.set(true)
         cloudState = "Starting..."
@@ -137,6 +143,35 @@ class MirrorService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!stoppedByUser) {
+            val restartIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val pending = PendingIntent.getActivity(
+                applicationContext,
+                999,
+                restartIntent,
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val alarmManager = getSystemService(AlarmManager::class.java)
+            try {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + 2000L,
+                    pending
+                )
+            } catch (_: SecurityException) {
+                alarmManager.set(
+                    AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + 2000L,
+                    pending
+                )
+            }
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun startForegroundCompat() {
